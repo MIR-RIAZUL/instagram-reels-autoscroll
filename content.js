@@ -35,6 +35,18 @@
     "광고"
   ]);
 
+  const PAID_PARTNERSHIP_PREFIXES = [
+    "paid partnership",
+    "colaboración pagada",
+    "partenariat rémunéré",
+    "bezahlte partnerschaft",
+    "parceria paga",
+    "partnership pubblicizzata",
+    "спонсорский",
+    "タイアップ投稿",
+    "유료 광고"
+  ];
+
   let settings = { ...DEFAULT_SETTINGS };
   let stats = { ...DEFAULT_STATS };
 
@@ -42,6 +54,7 @@
   let lastTime = 0;
   let completedLoops = 0;
   let scrollCooldownUntil = 0;
+  let adSkipCooldownUntil = 0;
   let pendingScrollTimer = null;
   let fixedModeTimer = null;
   let adRecheckTimer = null;
@@ -49,7 +62,8 @@
 
   // WeakSets prevent duplicate counting or repeated ad scans without memory leaks
   const countedVideos = new WeakSet();
-  const skippedAdVideos = new WeakSet();
+  const countedAdVideos = new WeakSet();
+  const adSkipAttemptAt = new WeakMap();
 
   // Safety breaker to prevent infinite rapid-skip loops if DOM changes unexpectedly
   let recentSkipTimestamps = [];
@@ -106,16 +120,46 @@
     const article = video.closest("article");
     if (article) return article;
 
-    // Walk up at most 10 levels to find the single-reel card container
+    // Walk up to find the single-reel card container without crossing into the full feed
     let node = video.parentElement;
     let best = video.parentElement;
-    for (let depth = 0; depth < 10 && node && node !== document.body; depth++) {
+    for (let depth = 0; depth < 20 && node && node !== document.body; depth++) {
+      if (node.tagName === "MAIN" || node.getAttribute("role") === "main") break;
       const videoCount = node.getElementsByTagName("video").length;
       if (videoCount > 1) break;
+      if (node.clientHeight > window.innerHeight * 1.45) break;
       best = node;
       node = node.parentElement;
     }
     return best;
+  }
+
+  function isTextSponsoredOrPromo(rawText) {
+    const text = (rawText || "").replace(/\s+/g, " ").trim().toLowerCase();
+    if (!text || text.length > 80) return false;
+    if (SPONSORED_LABELS.has(text)) return true;
+    return PAID_PARTNERSHIP_PREFIXES.some((prefix) => text.startsWith(prefix));
+  }
+
+  function getVisibleConcatText(el) {
+    const spans = el.querySelectorAll("span");
+    let out = "";
+    for (let i = 0; i < spans.length; i++) {
+      const s = spans[i];
+      if (s.childElementCount > 0) continue;
+      const rect = s.getBoundingClientRect();
+      if (rect.width <= 0.5 || rect.height <= 0.5) continue;
+      const style = window.getComputedStyle(s);
+      if (
+        style.display === "none" ||
+        style.visibility === "hidden" ||
+        style.opacity === "0"
+      ) {
+        continue;
+      }
+      out += s.textContent || "";
+    }
+    return out;
   }
 
   function isSponsoredReel(video) {
@@ -125,22 +169,33 @@
     // Fast attribute check for ad links or aria labels
     if (
       container.querySelector(
-        'a[href*="/ads/"], a[href*="ad_id="], [aria-label="Sponsored"]'
+        'a[href*="/ads/"], a[href*="ad_id="], a[href*="paid_partnership"], [aria-label="Sponsored"], [aria-label*="Paid partnership" i]'
       )
     ) {
       return true;
     }
 
-    // Scoped check of small text nodes (<span>, <a>) inside this single Reel only
-    const candidates = container.querySelectorAll("span, a");
+    // Scoped check of badge/header text nodes inside this single Reel only
+    const candidates = container.querySelectorAll("span, a, button");
     for (let i = 0; i < candidates.length; i++) {
       const el = candidates[i];
-      // Skip containers with nested elements to avoid reading huge text blocks
-      if (el.childElementCount > 0) continue;
-      const text = (el.textContent || "").trim().toLowerCase();
-      if (!text || text.length > 24) continue;
-      if (SPONSORED_LABELS.has(text)) {
-        return true;
+      const rawLen = (el.textContent || "").length;
+      if (rawLen === 0 || rawLen > 120) continue;
+
+      if (el.childElementCount <= 3) {
+        if (!isTextSponsoredOrPromo(el.textContent)) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0 && rect.height <= 45) {
+          return true;
+        }
+      } else if (el.childElementCount <= 30) {
+        // Handle obfuscated split-character "Sponsored" labels with hidden decoy spans
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0 && rect.height <= 45) {
+          if (isTextSponsoredOrPromo(getVisibleConcatText(el))) {
+            return true;
+          }
+        }
       }
     }
 
@@ -199,19 +254,30 @@
     return true;
   }
 
-  function scrollToNextReel(isAdSkip = false) {
+  function scrollToNextReel(isAdSkip = false, useFallbackScroll = false) {
     if (!isReelsPage() || document.hidden) return;
     if (!isAdSkip && !settings.enabled) return;
+    if (isAdSkip && (!settings.enabled || !settings.skipAds)) return;
     if (!isAdSkip && settings.pauseOnTyping && isUserTyping()) return;
 
     const now = Date.now();
-    if (now < scrollCooldownUntil) return;
-    scrollCooldownUntil = now + (isAdSkip ? 900 : 1400);
+    if (isAdSkip) {
+      if (now < adSkipCooldownUntil) return;
+      adSkipCooldownUntil = now + 700;
+      scrollCooldownUntil = Math.max(scrollCooldownUntil, now + 700);
+    } else {
+      if (now < scrollCooldownUntil) return;
+      scrollCooldownUntil = now + 1400;
+    }
 
     clearPendingTimers();
 
     const currentVideo = activeVideo || findActiveVideo();
-    if (currentVideo) {
+    if (isAdSkip && currentVideo && !currentVideo.paused) {
+      currentVideo.pause();
+    }
+
+    if (currentVideo && !useFallbackScroll) {
       const currentRect = currentVideo.getBoundingClientRect();
       const videos = Array.from(document.getElementsByTagName("video"))
         .filter((v) => {
@@ -225,7 +291,9 @@
         resetVideoTracking();
         return;
       }
+    }
 
+    if (currentVideo) {
       const container = findScrollableAncestor(currentVideo);
       if (container) {
         container.scrollBy({ top: container.clientHeight, behavior: "smooth" });
@@ -305,19 +373,33 @@
 
   function trySkipIfAd(video) {
     if (!video || !settings.skipAds || !settings.enabled) return false;
-    if (skippedAdVideos.has(video)) return true;
+    if (document.hidden) return false;
 
-    if (isSponsoredReel(video)) {
-      skippedAdVideos.add(video);
-      if (canRapidSkip()) {
+    const now = Date.now();
+    const lastAttempt = adSkipAttemptAt.get(video) || 0;
+    const alreadySkipped = countedAdVideos.has(video);
+
+    if (alreadySkipped && now - lastAttempt < 1000) {
+      return true;
+    }
+
+    if (alreadySkipped || isSponsoredReel(video)) {
+      if (!alreadySkipped) {
+        countedAdVideos.add(video);
+        if (countedVideos.has(video)) {
+          countedVideos.delete(video);
+          stats.reelsWatched = Math.max(0, stats.reelsWatched - 1);
+        }
         stats.adsSkipped += 1;
         saveStats();
         renderBadgeState();
+      }
+
+      if (now >= adSkipCooldownUntil && canRapidSkip()) {
+        adSkipAttemptAt.set(video, now);
+        if (!video.paused) video.pause();
         clearPendingTimers();
-        pendingScrollTimer = setTimeout(() => {
-          pendingScrollTimer = null;
-          scrollToNextReel(true);
-        }, 200);
+        scrollToNextReel(true, alreadySkipped);
       }
       return true;
     }
@@ -325,7 +407,7 @@
   }
 
   function countReelIfNew(video) {
-    if (!video || countedVideos.has(video) || skippedAdVideos.has(video)) return;
+    if (!video || countedVideos.has(video) || countedAdVideos.has(video)) return;
     countedVideos.add(video);
     stats.reelsWatched += 1;
     stats.limitReached = false;
@@ -382,6 +464,7 @@
 
     if (!settings.enabled || !activeVideo) return;
     if (document.hidden) return;
+    if (settings.skipAds && trySkipIfAd(activeVideo)) return;
     if (settings.pauseOnTyping && isUserTyping()) return;
     if (activeVideo.paused) return;
 
