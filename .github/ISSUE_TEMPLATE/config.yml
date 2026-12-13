@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Usage Guide & FAQ
+    url: https://github.com/MIR-RIAZUL/ig-reels-autoscroll#how-to-use-it-as-a-chrome-extension
+    about: Check the README for installation steps, shortcuts, and troubleshooting.
